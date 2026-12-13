@@ -3,6 +3,7 @@ macroLipids profile prefs, written with /api/v2/set_pref."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -48,6 +49,10 @@ def make_macro_client(
             if fail_readback and state["reads"] > 1:
                 raise httpx.ReadTimeout("profile unavailable", request=request)
             return httpx.Response(200, json=profile(state["prefs"]), request=request)
+        if endpoint == "/api/v2/get_macro_schedules":
+            return httpx.Response(200, json={"schedules": []}, request=request)
+        if endpoint == "/api/v2/get_diary":
+            return httpx.Response(200, json={"template": {"id": 0}}, request=request)
         assert endpoint == "/api/v2/set_pref"
         state["writes"].append((json["key"], json["val"]))
         number = len(state["writes"])
@@ -196,31 +201,28 @@ def test_failed_restoration_reports_partial_state_through_server(tmp_path, monke
     client, state = make_macro_client(tmp_path, fail_writes=(3, 4))
     monkeypatch.setattr(server, "_client", client)
 
-    result = json.loads(server.set_macro_split(30, 40, 30))
+    result = json.loads(asyncio.run(server.set_macro_split(30, 40, 30, confirmed=True)))
 
     assert result["status"] == "error"
-    message = result["message"]
-    assert "Partial macro update remains" in message
-    assert "restoring macroProtein failed" in message
-    assert 'Current raw ratios: {"protein": 30.0, "carbs": 4.0, "fat": 4.0}' in message
-    assert "current split (%)" in message
-    assert '"protein": 78.947' in message
-    assert state["prefs"] == {**ORIGINAL_PREFS, "macroProtein": "30.0"}
-    assert len(state["writes"]) == 6
+    assert result["operation_status"] == "partial_failure"
+    assert result["verification"] == "mismatch"
+    assert result["persisted"]["pref:macroCarbs"] == 40
+    assert float(state["prefs"]["macroProtein"]) == 2
+    assert len(state["writes"]) == 5
 
 
 def test_failed_readback_reports_unknown_state_through_server(tmp_path, monkeypatch):
     from cronometer_api_mcp import server
 
-    client, _ = make_macro_client(tmp_path, fail_writes=(2, 3), fail_readback=True)
+    client, state = make_macro_client(tmp_path, fail_writes=(2, 3), fail_readback=True)
     monkeypatch.setattr(server, "_client", client)
 
-    result = json.loads(server.set_macro_split(30, 40, 30))
+    result = json.loads(asyncio.run(server.set_macro_split(30, 40, 30, confirmed=True)))
 
     assert result["status"] == "error"
-    assert "Current macro split is unknown; changes may remain" in result["message"]
-    assert "readback failed" in result["message"]
-    assert "restoring macroProtein failed" in result["message"]
+    assert result["verification"] == "unknown"
+    assert result["persisted"] is None
+    assert len(state["writes"]) == 2
 
 
 def test_unset_original_preference_reports_incomplete_recovery(tmp_path):

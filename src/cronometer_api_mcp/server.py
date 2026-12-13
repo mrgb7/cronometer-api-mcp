@@ -12,11 +12,28 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Annotated, Literal
 
+from anyio import from_thread, to_thread
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from .client import CronometerClient
+from .settings import (
+    BaselineActivity,
+    CarbMode,
+    EnergyChange,
+    EnergySettings,
+    MacroMode,
+    NativeRate,
+    Nonnegative,
+    NutrientChange,
+    NutrientTargets,
+    SettingsResult,
+    TargetSettings,
+    WeightChange,
+    WeightMode,
+    WeightSettings,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -75,7 +92,10 @@ mcp = MCPServer(
         "get_nutrition_scores instead of calculating dates from conversation history. "
         "Use get_daily_nutrition(days=N) for calories or nutrients over the "
         "last N calendar days, including today; set date='yesterday' for complete "
-        "days only. Relative dates are resolved at call time in the account timezone."
+        "days only. Relative dates are resolved at call time in the account timezone. "
+        "Before changing any account target or energy setting, read the current "
+        "settings, show the proposed changes, and obtain explicit approval from "
+        "the user before supplying confirmed=true."
     ),
     version=_server_version(),
 )
@@ -1409,7 +1429,7 @@ def get_macro_targets() -> str:
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-def set_macro_targets(
+async def set_macro_targets(
     protein_g: float | None = None,
     fat_g: float | None = None,
     net_carbs_g: float | None = None,
@@ -1417,6 +1437,7 @@ def set_macro_targets(
     sodium_mg_min: float | None = None,
     sodium_mg_max: float | None = None,
     total_carbs_g: float | None = None,
+    confirmed: StrictBool = False,
 ) -> str:
     """Set the daily macro targets in grams, the weekly weight goal and/or sodium.
 
@@ -1436,32 +1457,29 @@ def set_macro_targets(
         protein_g: Daily protein target in grams.
         fat_g: Daily fat target in grams.
         net_carbs_g: Daily net-carb target in grams.
-        weight_goal_per_week: Weight change per week, -2 to 2 (e.g. -1.5).
+        weight_goal_per_week: Native weekly weight-change rate, -2 to 2.
         sodium_mg_min: Daily sodium target (lower bound) in mg.
         sodium_mg_max: Daily sodium upper limit in mg.
         total_carbs_g: Daily total-carb target in grams. Separate from net carbs.
+        confirmed: True only after the user explicitly approves these changes.
 
     Gram targets are written to both places the app keeps them (profile
     prefs and the per-nutrient target rows), so the diary summary and the
     target bars agree.
     """
-    try:
-        client = _get_client()
-        return _ok(
-            {
-                "fixed_targets": client.set_macro_targets(
-                    protein_g=protein_g,
-                    fat_g=fat_g,
-                    net_carbs_g=net_carbs_g,
-                    weight_goal_per_week=weight_goal_per_week,
-                    sodium_mg_min=sodium_mg_min,
-                    sodium_mg_max=sodium_mg_max,
-                    total_carbs_g=total_carbs_g,
-                )
-            }
-        )
-    except Exception as e:
-        return _err(e)
+    requested = {
+        "protein_g": protein_g,
+        "fat_g": fat_g,
+        "net_carbs_g": net_carbs_g,
+        "weight_goal_per_week": weight_goal_per_week,
+        "sodium_mg_min": sodium_mg_min,
+        "sodium_mg_max": sodium_mg_max,
+        "total_carbs_g": total_carbs_g,
+    }
+    result, targets = await _run_settings(
+        TargetSettings.legacy_macros, requested, confirmed
+    )
+    return _legacy_settings_response(result, fixed_targets=targets)
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -1477,25 +1495,153 @@ def get_energy_target() -> str:
         return _err(e)
 
 
-@mcp.tool(annotations=_READ_ONLY)
-def get_nutrient_targets() -> str:
-    """Read configured nutrient targets, including hidden rows.
+def _legacy_settings_response(result: SettingsResult, **details) -> str:
+    data = result.model_dump(mode="json")
+    if result.status == "success":
+        data.update(details)
+    else:
+        data["operation_status"] = result.status
+        data["status"] = (
+            "error" if result.status != "confirmation_required" else result.status
+        )
+        data["message"] = (
+            next(iter(result.unsupported_fields.values()), None)
+            or next(iter(result.warnings), None)
+            or "Cronometer did not verify all requested settings. See verification and partial_failures."
+        )
+    return json.dumps(data, indent=2)
 
-    Returns the nutrient IDs, names, units, minimums, maximums, visibility
-    and whether each row is customized. These are targets, not intake totals.
+
+async def _run_settings(method, *args):
+    """Keep synchronous HTTP off the event loop, with cooperative cancellation."""
+
+    def run():
+        from_thread.check_cancelled()
+        settings = TargetSettings(_get_client(), checkpoint=from_thread.check_cancelled)
+        return method(settings, *args)
+
+    return await to_thread.run_sync(run)
+
+
+@mcp.tool(annotations=_READ_ONLY, structured_output=True)
+async def get_nutrient_targets() -> NutrientTargets:
+    """Read Cronometer's nutrient catalog and configured targets, including hidden rows.
+
+    Null bounds mean the API did not report a saved value. A catalog RDI is a
+    reference value and is not necessarily the account's default target.
     """
     try:
-        return _ok({"targets": _get_client().get_nutrient_targets()})
-    except Exception as e:
-        return _err(e)
+        return await _run_settings(TargetSettings.nutrient_targets)
+    except Exception:
+        logger.warning("Cronometer nutrient settings read failed")
+        return NutrientTargets(
+            status="error",
+            warnings=["Could not read the nutrient catalog and targets."],
+        )
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT, structured_output=True)
+async def set_nutrient_targets(
+    targets: Annotated[list[NutrientChange], Field(min_length=1, max_length=50)],
+    confirmed: StrictBool = False,
+) -> SettingsResult:
+    """Set one or more existing nutrient targets after explicit user approval.
+
+    Identify each nutrient by name or ID. Supported mass units are converted
+    to the native unit; omitted bounds and visibility are preserved. Inspect
+    verification and partial_failures before retrying. Customize-only resets
+    and catalog entries without a target row may be unsupported.
+    """
+    return await _run_settings(TargetSettings.set_nutrients, targets, confirmed)
+
+
+@mcp.tool(annotations=_READ_ONLY, structured_output=True)
+async def get_energy_settings() -> EnergySettings:
+    """Read saved energy settings and today's separately calculated diary values."""
+    try:
+        return await _run_settings(TargetSettings.energy)
+    except Exception:
+        logger.warning("Cronometer energy settings read failed")
+        return EnergySettings(
+            status="error",
+            warnings=["Could not read the profile and diary energy settings."],
+        )
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT, structured_output=True)
+async def set_energy_settings(
+    energy_target_kcal: Nonnegative | None = None,
+    custom_bmr_kcal: Nonnegative | None = None,
+    baseline_activity_level: BaselineActivity | None = None,
+    weekly_weight_change_native: NativeRate | None = None,
+    include_exercise_energy: StrictBool | None = None,
+    include_tracker_activity: StrictBool | None = None,
+    fixed_energy_target_enabled: StrictBool | None = None,
+    confirmed: StrictBool = False,
+) -> SettingsResult:
+    """Update verified energy settings; unsupported requests perform no writes.
+
+    Exercise inclusion, preset baseline activity and an explicitly requested
+    native weekly rate are writable. A fixed calorie request never adjusts the weekly goal. Read
+    get_energy_settings and obtain explicit user approval first.
+    """
+    change = EnergyChange(
+        energy_target_kcal=energy_target_kcal,
+        custom_bmr_kcal=custom_bmr_kcal,
+        baseline_activity_level=baseline_activity_level,
+        weekly_weight_change_native=weekly_weight_change_native,
+        include_exercise_energy=include_exercise_energy,
+        include_tracker_activity=include_tracker_activity,
+        fixed_energy_target_enabled=fixed_energy_target_enabled,
+    )
+    return await _run_settings(TargetSettings.set_energy, change, confirmed)
+
+
+@mcp.tool(annotations=_READ_ONLY, structured_output=True)
+async def get_weight_goal() -> WeightSettings:
+    """Read dated profile weight, display units, the native weekly goal and diary surplus."""
+    try:
+        return await _run_settings(TargetSettings.weight)
+    except Exception:
+        logger.warning("Cronometer weight settings read failed")
+        return WeightSettings(
+            status="error", warnings=["Could not read the recorded weight and goal."]
+        )
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT, structured_output=True)
+async def set_weight_goal(
+    target_body_weight: Nonnegative | None = None,
+    target_weight_unit: Literal["kg", "lb"] | None = None,
+    weekly_weight_change_native: NativeRate | None = None,
+    weekly_weight_change_kg: Annotated[float, Field(strict=True, allow_inf_nan=False)]
+    | None = None,
+    mode: WeightMode | None = None,
+    confirmed: StrictBool = False,
+) -> SettingsResult:
+    """Set a target body weight, weekly weight-change rate or maintain mode after approval.
+
+    Weight mirrors are verified in the account's display unit and kilograms.
+    Pass one weekly rate: native lb/week or kg/week. Gain and loss must match
+    the sign of the rate. Changing the target weight alone keeps the weekly rate.
+    """
+    change = WeightChange(
+        target_body_weight=target_body_weight,
+        target_weight_unit=target_weight_unit,
+        weekly_weight_change_native=weekly_weight_change_native,
+        weekly_weight_change_kg=weekly_weight_change_kg,
+        mode=mode,
+    )
+    return await _run_settings(TargetSettings.set_weight, change, confirmed)
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-def update_nutrient_targets(
+async def update_nutrient_targets(
     nutrient_id: Annotated[int, Field(strict=True)],
-    minimum: float | None = None,
-    maximum: float | None = None,
-    visible: bool | None = None,
+    minimum: Nonnegative | None = None,
+    maximum: Nonnegative | None = None,
+    visible: StrictBool | None = None,
+    confirmed: StrictBool = False,
 ) -> str:
     """Update an existing nutrient target (for example a vitamin or mineral).
 
@@ -1504,52 +1650,62 @@ def update_nutrient_targets(
     Supplying a bound makes the row custom. Use set_macro_targets for fixed
     protein, fat and carbs, and Cronometer's energy settings for calories.
     """
-    try:
-        target = _get_client().update_nutrient_targets(
-            nutrient_id, minimum=minimum, maximum=maximum, visible=visible
-        )
-        return _ok({"target": target})
-    except Exception as e:
-        return _err(e)
+    change = NutrientChange(
+        nutrient_id=nutrient_id, min=minimum, max=maximum, visible=visible
+    )
+    result = await _run_settings(TargetSettings.set_nutrients, [change], confirmed)
+    target = (result.persisted or {}).get(f"nutrient:{nutrient_id}")
+    if target is not None:
+        target = {
+            "id": nutrient_id,
+            "min": target["min"],
+            "max": target["max"],
+            "vis": target["visible"],
+            "custom": target["custom"],
+        }
+    return _legacy_settings_response(result, target=target)
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-def update_weight_goal(weight_goal_per_week: float) -> str:
-    """Update the weekly weight-change rate, in the account's weight unit.
+async def update_weight_goal(
+    weight_goal_per_week: float, confirmed: StrictBool = False
+) -> str:
+    """Update the native weekly weight-change rate.
 
     Read get_macro_targets for the current goal and unit, and confirm the
     change with the user. Range: -2 (loss) to +2 (gain); 0 maintains weight.
     This sets a weekly rate, not a goal body weight.
     """
-    try:
-        targets = _get_client().set_macro_targets(
-            weight_goal_per_week=weight_goal_per_week
-        )
-        return _ok(
-            {
-                "weight_goal_per_week": targets["weight_goal_per_week"],
-                "weight_unit": targets["weight_unit"],
-            }
-        )
-    except Exception as e:
-        return _err(e)
+    result, targets = await _run_settings(
+        TargetSettings.legacy_macros,
+        {"weight_goal_per_week": weight_goal_per_week},
+        confirmed,
+    )
+    return _legacy_settings_response(
+        result,
+        weight_goal_per_week=(result.persisted or {}).get("pref:weightGoal"),
+        weight_unit=(targets or {}).get("weight_unit"),
+    )
 
 
-@mcp.tool(annotations=_WRITE_IDEMPOTENT)
-def set_macro_mode(mode: Literal["fixed_targets", "macro_ratios"]) -> str:
-    """Switch the account between Fixed Targets and Macro Ratios.
+@mcp.tool(annotations=_WRITE_IDEMPOTENT, structured_output=True)
+async def set_macro_mode(
+    mode: MacroMode | None = None,
+    carb_tracking: CarbMode | None = None,
+    confirmed: StrictBool = False,
+) -> SettingsResult:
+    """Switch Fixed Targets or Macro Ratios and select total or net carbohydrates.
 
-    Read get_macro_targets and confirm with the user before switching.
-    The saved gram amounts and percentages are left in place.
+    Preserves existing grams and ratios. Keto mode and active macro template
+    edits are unsupported. Obtain explicit user approval before changing settings.
     """
-    try:
-        return _ok(_get_client().set_macro_mode(mode))
-    except Exception as e:
-        return _err(e)
+    return await _run_settings(TargetSettings.set_macro, mode, carb_tracking, confirmed)
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
-def set_macro_split(protein: float, carbs: float, fat: float) -> str:
+async def set_macro_split(
+    protein: float, carbs: float, fat: float, confirmed: StrictBool = False
+) -> str:
     """Set how the energy target is split between protein, carbs and fat.
 
     This changes the user's real targets: confirm the numbers with the user
@@ -1564,11 +1720,9 @@ def set_macro_split(protein: float, carbs: float, fat: float) -> str:
         carbs: Carbohydrate share in percent (e.g. 40).
         fat: Fat share in percent (e.g. 30).
     """
-    try:
-        client = _get_client()
-        return _ok({"macro_split": client.set_macro_split(protein, carbs, fat)})
-    except Exception as e:
-        return _err(e)
+    split = {"protein": protein, "carbs": carbs, "fat": fat}
+    result = await _run_settings(TargetSettings.legacy_split, split, confirmed)
+    return _legacy_settings_response(result, macro_split=split)
 
 
 # ------------------------------------------------------------------

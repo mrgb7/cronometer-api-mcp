@@ -174,12 +174,17 @@ server. Leave the variable unset or blank for the full tool set.
 | `add_exercise` | Log an exercise with its duration and calories burned |
 | `get_macro_targets` | Current macro mode, fixed-gram targets, weekly weight-change rate, macro split, weekly schedule and saved templates |
 | `set_macro_targets` | Set protein, fat, net-carb or total-carb targets in grams, the weekly weight-change rate, or the sodium range |
-| `set_macro_mode` | Switch between Fixed Targets and Macro Ratios without changing the saved gram amounts or ratios |
+| `set_macro_mode` | Switch between Fixed Targets and Macro Ratios or select total/net carbs without changing saved grams or ratios |
 | `set_macro_split` | Set the protein / carbs / fat split in percent of energy |
-| `get_nutrient_targets` | Read configured nutrient targets with their IDs, units, bounds and visibility |
-| `update_nutrient_targets` | Update the bounds or visibility of an existing nutrient target by ID |
+| `get_nutrient_targets` | Read the entire nutrient catalog and overlay configured bounds, visibility and customization |
+| `set_nutrient_targets` | Update one or more existing nutrient targets by name or ID |
+| `update_nutrient_targets` | Compatibility tool: update one target by ID |
 | `get_energy_target` | Read today's effective diary calorie target and the separately saved custom calorie setting |
-| `update_weight_goal` | Set the weekly weight-change rate in the account's weight unit |
+| `get_energy_settings` | Read saved energy preferences and today's calculated energy breakdown |
+| `set_energy_settings` | Update verified energy preferences without changing unrelated settings |
+| `get_weight_goal` | Read the dated weight, target, weekly rate and an estimated energy adjustment |
+| `set_weight_goal` | Update target weight and/or weekly rate, verifying both native weight mirrors |
+| `update_weight_goal` | Compatibility tool: set the native weekly rate in lb/week |
 | `get_fasting_history` | Fasting history within a date range |
 | `get_fasting_stats` | Aggregate fasting statistics |
 | `list_biometrics` | List trackable biometric metrics and their units |
@@ -187,6 +192,101 @@ server. Leave the variable unset or blank for the full tool set.
 | `add_biometric` | Record a biometric reading such as a weight or body fat |
 
 All date parameters use `YYYY-MM-DD` format and default to today when omitted.
+
+### Nutrition targets and energy settings
+
+Read the current values, show the proposed changes, then obtain explicit
+user approval before passing `confirmed: true`. This applies to the existing
+`set_macro_targets`, `set_macro_split`, `update_nutrient_targets`, and
+`update_weight_goal` tools as well. Their existing argument names and text
+response fields remain available. The new tools return MCP structured output
+with a JSON text copy for older clients.
+
+| Tool | Input |
+| --- | --- |
+| `get_nutrient_targets` | `{}`. Includes catalog-only and hidden nutrients. Each entry has `id`, `name`, `category`, `unit`, `min`, `max`, `default_target`, `default_source`, `custom`, `visible`, `trackable`, and `has_target_row`. |
+| `set_nutrient_targets` | `targets` (1–50 entries) and `confirmed`. Each entry accepts exactly one of `nutrient` (name, alias, or integer ID) and `nutrient_id` (integer), plus optional `min`, `max`, `unit`, `visible`, or `reset`. `reset: true` cannot be combined with edits. |
+| `get_energy_settings` | `{}`. Returns `configured` profile values and a separate `calculated` diary section. |
+| `set_energy_settings` | Optional `include_exercise_energy`, `baseline_activity_level`, `weekly_weight_change_native`, and `confirmed`. Accepted but currently unsupported: `energy_target_kcal`, `fixed_energy_target_enabled`, `custom_bmr_kcal`, `include_tracker_activity`. |
+| `set_macro_mode` | Optional `mode` (`fixed_targets`, `macro_ratios`, `keto_calculator`) and/or `carb_tracking` (`total_carbs`, `net_carbs`), plus `confirmed`. `keto_calculator` returns `unsupported`. |
+| `get_weight_goal` | `{}`. Returns dated recorded weight, absolute goal, weekly rate and the diary's reported surplus alongside an estimated adjustment. |
+| `set_weight_goal` | Optional `target_body_weight`, `target_weight_unit` (`kg` or `lb`, default: account display unit), `weekly_weight_change_native` (lb/week), `weekly_weight_change_kg` (kg/week), `mode` (`maintain`, `gain`, `lose`), and `confirmed`. Pass at most one weekly-rate field. |
+
+Example request to `set_nutrient_targets`:
+
+```json
+{
+  "targets": [
+    {"nutrient": "fiber", "min": 38, "unit": "g"},
+    {"nutrient": "saturated_fat", "max": 10, "unit": "g"},
+    {"nutrient": "vitamin_c", "min": 200, "unit": "mg"}
+  ],
+  "confirmed": true
+}
+```
+
+An example success response for a single fiber update:
+
+```json
+{
+  "status": "success",
+  "requested": {"targets": [{"nutrient": "fiber", "min": 38, "unit": "g"}]},
+  "previous": {"nutrient:291": {"min": 25, "max": null, "visible": true, "custom": false}},
+  "persisted": {"nutrient:291": {"min": 38, "max": null, "visible": true, "custom": true}},
+  "verification": "verified",
+  "warnings": [],
+  "unsupported_fields": {},
+  "partial_failures": []
+}
+```
+
+- Names are resolved against Cronometer's catalog; use the ID where names are
+  ambiguous. Use the catalog unit or a compatible mass unit (`kg`, `g`, `mg`,
+  `µg`, `ug`, or `mcg`). IU is not converted into mass. Bounds must be finite,
+  nonnegative, and an updated lower bound cannot exceed the upper bound.
+  Omitted or null bounds and visibility stay unchanged. `default_target` is
+  the catalog reference intake (`catalog_rdi`) when available, not an
+  account-specific default. Reset on a non-custom row is a no-op; resetting a
+  customized row or creating a missing row is unsupported.
+- Fixed protein, fat, total-carb and net-carb bounds require Fixed Targets.
+  Both the target row and the corresponding profile bounds are verified.
+  Switching to Fixed Targets requires compatible saved grams and matching
+  target rows. Switching to Macro Ratios requires valid saved ratios.
+  Global macro and energy changes are blocked if an active override schedule
+  or selected template could make those changes misleading. Schedules and
+  templates can still be read with `get_macro_targets`.
+- Baseline presets are `no_activity`, `sedentary`, `lightly_active`,
+  `moderately_active`, and `very_active` (multipliers 0, 0.2, 0.375, 0.5,
+  and 0.9). Changing a custom/unrecognized baseline is unavailable.
+  `{"baseline_activity_level":"sedentary","include_exercise_energy":false,"confirmed":true}`
+  updates both preferences and returns a fresh diary calculation when
+  available. A stored custom calorie target does not establish that it is
+  active. To set a fixed target, use
+  [Custom Energy Target](https://support.cronometer.com/hc/en-us/articles/360060064432-Weight-Goal-or-Custom-Energy-Target)
+  in Cronometer. The MCP does not approximate a fixed target by changing the
+  weekly goal. The Garmin import flag and tracker calories are reported
+  separately from the unverified generic tracker-inclusion setting.
+- `{"target_body_weight":73,"target_weight_unit":"kg","confirmed":true}`
+  updates `wgkg` in kilograms and `wg` in the account's display unit without
+  changing the weekly rate. Cronometer stores `weightGoal` in **lb/week**,
+  independent of display units; the supported range is ±2 lb/week. It uses
+  1 lb = 0.45359237 kg for conversion. `maintain` sets the rate to zero;
+  `gain` or `lose` needs a compatible signed rate, using the existing rate
+  if none is supplied. The energy estimate uses about 500 kcal/day per
+  lb/week; it is not the diary's actual surplus and may not apply in fixed
+  energy mode.
+
+The mobile API writes individual rows and preferences, not atomic batches.
+The MCP validates the request against the current account state before
+writing. `unsupported` and `invalid` mean no writes were attempted. On an
+ambiguous write it reads back the state before deciding whether to stop or
+restore. `restored` means the previous snapshot was verified; `mismatch`
+means at least one value differs, and `unknown` means readback failed.
+Restoration only touches values still matching a value the MCP tried to write.
+On explicit session rejection the MCP can reauthenticate; it does not replay
+ambiguous writes. The HTTP client bounds individual requests, and cancellation
+stops additional writes at the next checkpoint. An in-flight request may
+complete, so reconciliation and safe restoration can continue after cancellation.
 
 ### Diary groups
 
@@ -327,3 +427,17 @@ scores = client.get_nutrition_scores()
 ## License
 
 MIT
+
+## Nutrition settings capability matrix
+
+| Operation | Status | Coverage |
+| --- | --- | --- |
+| Nutrient catalog and saved targets | Fully implemented | All entries returned by Cronometer, joined with their saved rows; missing values are `null`. |
+| Single and batch nutrient edits | Fully implemented for existing rows | Bounds, visibility, unit conversion, readback, and best-effort restoration. |
+| Reset or create a nutrient target | Partial | An existing non-custom row is already reset. Personalized default restoration and creation of a missing row are unavailable. |
+| Energy configuration | Partial | Reads saved inputs, effective target, calculated BMR and expenditure components. Writes exercise inclusion, preset baseline activity, and an explicitly requested weekly rate. |
+| Fixed calorie target, fixed/dynamic switch, custom BMR, generic tracker inclusion | Unavailable for writes | Use Cronometer. The MCP reports known saved inputs or separate diary components without inferring activation or BMR method. |
+| Fixed Targets, Macro Ratios, total/net carbs | Fully implemented for supported account configurations | Validates saved values and blocks writes when a schedule or active template can override them. |
+| Keto Calculator | Unavailable for switching | The MCP does not guess the native mode and supporting settings. |
+| Weight goal | Fully implemented for existing native preferences | Dated recorded weight, absolute goal, signed weekly rate, gain/lose/maintain, unit conversion, and estimated energy adjustment. |
+| Macro schedules and templates | Partial | Read via `get_macro_targets`; write in Cronometer. |

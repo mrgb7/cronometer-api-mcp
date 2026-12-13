@@ -293,12 +293,7 @@ class CronometerClient:
             # session.json poisoned by an older build (issue #29) can't defeat
             # an explicit deploy-time setting without invalidating the cache.
             self._timezone = self._resolve_timezone(timezone)
-            logger.debug(
-                "Restored Cronometer session for user_id=%d (tz=%s) from %s",
-                user_id,
-                self._timezone,
-                self._session_path,
-            )
+            logger.debug("Restored cached Cronometer session")
 
     def _save_cached_session(self) -> None:
         """Persist (user_id, token, timezone) so future processes can reuse it."""
@@ -391,7 +386,7 @@ class CronometerClient:
             "config": {"call_version": 2},
         }
 
-        logger.info("Logging in to Cronometer as %s", username)
+        logger.info("Logging in to Cronometer")
         with self._auth_lock:
             resp = self._http.post("/api/v2/login", json=payload)
             resp.raise_for_status()
@@ -404,7 +399,7 @@ class CronometerClient:
                         "enabled; set CRONOMETER_TOTP_SECRET to the base32 key "
                         "shown when 2FA was set up"
                     )
-                raise CronometerError(f"Login failed: {data}")
+                raise CronometerError("Cronometer rejected the login")
 
             self._user_id = data["id"]
             self._token = data["sessionKey"]
@@ -414,12 +409,7 @@ class CronometerClient:
             # CRONOMETER_ACCOUNT_TZ override, if set, wins over the response.
             self._timezone = self._resolve_timezone(data.get("timezone"))
             self._save_cached_session()
-            logger.info(
-                "Cronometer login successful (userId=%d, tz=%s, token=%s...)",
-                self._user_id,
-                self._timezone,
-                self._token[:8] if self._token else "???",
-            )
+            logger.info("Cronometer login successful")
 
     def _ensure_auth(self) -> None:
         """Login lazily on first use."""
@@ -462,7 +452,14 @@ class CronometerClient:
             self._invalidate_session()
             self.login()
 
-    def _request(self, endpoint: str, payload: dict, *, _retried: bool = False) -> dict:
+    def _request(
+        self,
+        endpoint: str,
+        payload: dict,
+        *,
+        _retried: bool = False,
+        retry_ambiguous: bool = True,
+    ) -> dict:
         """Send a v2 POST request with JSON auth block. Re-authenticates once on failure.
 
         Callers must build payloads from authenticated state (read identity via
@@ -485,7 +482,9 @@ class CronometerClient:
                 resp.status_code,
             )
             self._reauthenticate(sent_token)
-            return self._request(endpoint, payload, _retried=True)
+            return self._request(
+                endpoint, payload, _retried=True, retry_ambiguous=retry_ambiguous
+            )
 
         resp.raise_for_status()
         data = resp.json()
@@ -494,11 +493,14 @@ class CronometerClient:
         # session comes back as {"result": "FAIL", "error": "..."}; "FAILURE" is
         # kept defensively (never observed in real traffic, but harmless).
         if isinstance(data, dict) and data.get("result") in ("FAIL", "FAILURE"):
-            if not _retried:
-                logger.warning("Cronometer request failed, re-authenticating: %s", data)
+            rejected_token = data.get("error") == "Token Authorization failed"
+            if not _retried and (retry_ambiguous or rejected_token):
+                logger.warning("Cronometer request rejected; re-authenticating")
                 self._reauthenticate(sent_token)
-                return self._request(endpoint, payload, _retried=True)
-            raise CronometerError(f"Cronometer API error: {data}")
+                return self._request(
+                    endpoint, payload, _retried=True, retry_ambiguous=retry_ambiguous
+                )
+            raise CronometerError("Cronometer rejected the request")
 
         return data
 
@@ -2161,7 +2163,7 @@ class CronometerClient:
         return data
 
     def get_nutrient_definitions(self) -> dict[int, dict]:
-        """Get the nutrient definition map (id -> {name, unit, category}).
+        """Get the nutrient definition map including the catalog RDI.
 
         The get_nutrients endpoint returns the account's nutrient catalog --
         names, units, RDIs, and categories -- not consumed amounts. We use it
@@ -2179,6 +2181,8 @@ class CronometerClient:
                     "name": n.get("name"),
                     "unit": n.get("unit"),
                     "category": n.get("category"),
+                    "rdi": n.get("rdi"),
+                    "track": n.get("track"),
                 }
             self._nutrient_defs = defs
         return self._nutrient_defs
@@ -2447,7 +2451,14 @@ class CronometerClient:
         Each row is {"id", "min", "max", "vis", "custom"}.
         """
         data = self._request("/api/v2/get_targets", {"config": {"call_version": 1}})
-        return {row["id"]: row for row in data.get("targets") or [] if "id" in row}
+        rows = data.get("targets")
+        if not isinstance(rows, list):
+            raise CronometerError("Cronometer returned no target-row list")
+        return {
+            row["id"]: row
+            for row in rows
+            if isinstance(row, dict) and type(row.get("id")) is int
+        }
 
     def _edit_target_row(self, current: dict, nutrient_id: int, **changes) -> dict:
         """Write one target row with /api/v2/edit_target.
@@ -2463,9 +2474,9 @@ class CronometerClient:
             "cus": current.get("custom", False),
         }
         body.update(changes)
-        data = self._request("/api/v2/edit_target", dict(body))
+        data = self._request("/api/v2/edit_target", dict(body), retry_ambiguous=False)
         if data.get("result") != "SUCCESS":
-            raise CronometerError(f"edit_target {nutrient_id} failed: {data}")
+            raise CronometerError(f"Cronometer rejected target {nutrient_id}")
         return body
 
     def get_nutrient_targets(self) -> list[dict]:
@@ -2679,12 +2690,7 @@ class CronometerClient:
 
             # 1) profile prefs
             for key, val in writes.items():
-                data = self._request(
-                    "/api/v2/set_pref",
-                    {"key": key, "val": val, "config": {"call_version": 1}},
-                )
-                if data.get("result") != "SUCCESS":
-                    raise CronometerError(f"set_pref {key} failed: {data}")
+                self._set_macro_pref(key, val)
             if writes:
                 prefs = self._get_profile_prefs()
                 wrong = {
@@ -2711,17 +2717,23 @@ class CronometerClient:
                         f"Target rows did not read back as written: {wrong_rows}"
                     )
 
-            logger.info("Set macro targets: prefs=%s rows=%s", writes, row_changes)
+            logger.info("Updated Cronometer macro targets")
             return self.get_fixed_macro_targets()
 
     def _get_profile_prefs(self) -> dict:
         """Profile prefs as one flat dict (the API returns one-key objects)."""
-        profile = self._request("/api/v2/get_profile", {"config": {"call_version": 1}})
+        return self._profile_preferences(self._get_profile())
+
+    @staticmethod
+    def _profile_preferences(profile: dict) -> dict:
         prefs: dict = {}
         for pref in profile.get("prefs") or []:
             if isinstance(pref, dict):
                 prefs.update(pref)
         return prefs
+
+    def _get_profile(self) -> dict:
+        return self._request("/api/v2/get_profile", {"config": {"call_version": 1}})
 
     def get_diary_groups(self) -> list[dict]:
         """The account's diary groups (meal slots), in diary order.
@@ -2864,9 +2876,9 @@ class CronometerClient:
             "val": str(value),
             "config": {"call_version": 1},
         }
-        data = self._request("/api/v2/set_pref", payload)
+        data = self._request("/api/v2/set_pref", payload, retry_ambiguous=False)
         if data.get("result") != "SUCCESS":
-            raise CronometerError(f"Failed to set {key}: {data}")
+            raise CronometerError(f"Cronometer rejected preference {key}")
 
     def set_macro_mode(self, mode: str) -> dict:
         """Switch between Fixed Targets and Macro Ratios."""
@@ -2938,7 +2950,7 @@ class CronometerClient:
                     raise CronometerError(
                         f"Failed to set {key} ({type(exc).__name__}: {exc}). {outcome}"
                     ) from exc
-        logger.info("Set macro split to %s", split)
+        logger.info("Updated Cronometer macro split")
         return split
 
     # ------------------------------------------------------------------

@@ -1,4 +1,4 @@
-import json
+import asyncio
 from datetime import date
 
 import pytest
@@ -35,15 +35,21 @@ def test_get_nutrient_targets_labels_hidden_rows(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(server, "_client", client)
 
-    result = json.loads(server.get_nutrient_targets())
+    result = asyncio.run(server.get_nutrient_targets()).model_dump()
 
     sodium = next(row for row in result["targets"] if row["id"] == 307)
     assert sodium == {
         "id": 307,
         "name": "Sodium",
         "unit": "mg",
+        "category": None,
+        "default_target": None,
+        "default_source": None,
+        "trackable": None,
+        "has_target_row": True,
         "min": 1500,
         "max": 2300,
+        "visible": False,
         "vis": False,
         "custom": False,
     }
