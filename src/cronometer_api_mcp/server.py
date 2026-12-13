@@ -1385,7 +1385,7 @@ def import_recipe(ingredients: str, name: str | None = None) -> str:
 def get_macro_targets() -> str:
     """Get current macro targets including weekly schedule and templates.
 
-    Returns fixed-gram targets, weight goal, sodium range, the macro split
+    Returns the current mode, fixed-gram targets, weight goal, sodium range, the macro split
     (percent of energy for protein, carbs and fat), the weekly macro schedule
     (which template applies to each day) and all saved macro target templates
     with their values. The split describes saved ratios, which are inactive
@@ -1416,6 +1416,7 @@ def set_macro_targets(
     weight_goal_per_week: float | None = None,
     sodium_mg_min: float | None = None,
     sodium_mg_max: float | None = None,
+    total_carbs_g: float | None = None,
 ) -> str:
     """Set the daily macro targets in grams, the weekly weight goal and/or sodium.
 
@@ -1426,11 +1427,10 @@ def set_macro_targets(
     Gram targets require Fixed Targets mode in Cronometer's Macro & Energy
     Targets settings.
 
-    The calorie target cannot be set directly: Cronometer computes it from
-    BMR, activity level and the weight goal. Move it with
-    weight_goal_per_week (in the account's weight unit per week, negative to
-    lose; each 1 lb/week is about 500 kcal/day). Check the result with
-    get_food_log's energy_summary.total_target_kcal.
+    In Cronometer's calculated energy mode, the weekly weight goal affects
+    the calorie target. Check the effective target with
+    get_food_log's energy_summary.total_target_kcal. Custom energy targets
+    are managed in the Cronometer app.
 
     Args:
         protein_g: Daily protein target in grams.
@@ -1439,6 +1439,7 @@ def set_macro_targets(
         weight_goal_per_week: Weight change per week, -2 to 2 (e.g. -1.5).
         sodium_mg_min: Daily sodium target (lower bound) in mg.
         sodium_mg_max: Daily sodium upper limit in mg.
+        total_carbs_g: Daily total-carb target in grams. Separate from net carbs.
 
     Gram targets are written to both places the app keeps them (profile
     prefs and the per-nutrient target rows), so the diary summary and the
@@ -1455,9 +1456,94 @@ def set_macro_targets(
                     weight_goal_per_week=weight_goal_per_week,
                     sodium_mg_min=sodium_mg_min,
                     sodium_mg_max=sodium_mg_max,
+                    total_carbs_g=total_carbs_g,
                 )
             }
         )
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_energy_target() -> str:
+    """Read today's effective calorie target and the saved custom calorie target.
+
+    The saved custom value is a setting and may be inactive. Use
+    effective_target_kcal for today's actual diary goal.
+    """
+    try:
+        return _ok(_get_client().get_energy_target())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def get_nutrient_targets() -> str:
+    """Read configured nutrient targets, including hidden rows.
+
+    Returns the nutrient IDs, names, units, minimums, maximums, visibility
+    and whether each row is customized. These are targets, not intake totals.
+    """
+    try:
+        return _ok({"targets": _get_client().get_nutrient_targets()})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def update_nutrient_targets(
+    nutrient_id: Annotated[int, Field(strict=True)],
+    minimum: float | None = None,
+    maximum: float | None = None,
+    visible: bool | None = None,
+) -> str:
+    """Update an existing nutrient target (for example a vitamin or mineral).
+
+    Read get_nutrient_targets first to find the ID, units and current values,
+    and confirm the change with the user. Omitted fields keep their values.
+    Supplying a bound makes the row custom. Use set_macro_targets for fixed
+    protein, fat and carbs, and Cronometer's energy settings for calories.
+    """
+    try:
+        target = _get_client().update_nutrient_targets(
+            nutrient_id, minimum=minimum, maximum=maximum, visible=visible
+        )
+        return _ok({"target": target})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def update_weight_goal(weight_goal_per_week: float) -> str:
+    """Update the weekly weight-change rate, in the account's weight unit.
+
+    Read get_macro_targets for the current goal and unit, and confirm the
+    change with the user. Range: -2 (loss) to +2 (gain); 0 maintains weight.
+    This sets a weekly rate, not a goal body weight.
+    """
+    try:
+        targets = _get_client().set_macro_targets(
+            weight_goal_per_week=weight_goal_per_week
+        )
+        return _ok(
+            {
+                "weight_goal_per_week": targets["weight_goal_per_week"],
+                "weight_unit": targets["weight_unit"],
+            }
+        )
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations=_WRITE_IDEMPOTENT)
+def set_macro_mode(mode: Literal["fixed_targets", "macro_ratios"]) -> str:
+    """Switch the account between Fixed Targets and Macro Ratios.
+
+    Read get_macro_targets and confirm with the user before switching.
+    The saved gram amounts and percentages are left in place.
+    """
+    try:
+        return _ok(_get_client().set_macro_mode(mode))
     except Exception as e:
         return _err(e)
 

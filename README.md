@@ -172,9 +172,14 @@ server. Leave the variable unset or blank for the full tool set.
 |------|-------------|
 | `search_activities` | Find activities to log as exercise, by name |
 | `add_exercise` | Log an exercise with its duration and calories burned |
-| `get_macro_targets` | Fixed-gram macro targets, weight goal, macro split (percent of energy), weekly macro schedule and saved target templates |
-| `set_macro_targets` | Set protein / fat / net-carb targets in grams, the weekly weight goal (which moves the calorie target) and the sodium range; writes both the profile prefs and the per-nutrient target rows |
+| `get_macro_targets` | Current macro mode, fixed-gram targets, weekly weight-change rate, macro split, weekly schedule and saved templates |
+| `set_macro_targets` | Set protein, fat, net-carb or total-carb targets in grams, the weekly weight-change rate, or the sodium range |
+| `set_macro_mode` | Switch between Fixed Targets and Macro Ratios without changing the saved gram amounts or ratios |
 | `set_macro_split` | Set the protein / carbs / fat split in percent of energy |
+| `get_nutrient_targets` | Read configured nutrient targets with their IDs, units, bounds and visibility |
+| `update_nutrient_targets` | Update the bounds or visibility of an existing nutrient target by ID |
+| `get_energy_target` | Read today's effective diary calorie target and the separately saved custom calorie setting |
+| `update_weight_goal` | Set the weekly weight-change rate in the account's weight unit |
 | `get_fasting_history` | Fasting history within a date range |
 | `get_fasting_stats` | Aggregate fasting statistics |
 | `list_biometrics` | List trackable biometric metrics and their units |

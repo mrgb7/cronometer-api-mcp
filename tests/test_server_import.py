@@ -24,6 +24,7 @@ EXPECTED_TOOLS = {
     "get_biometrics",
     "get_daily_nutrition",
     "get_diary_groups",
+    "get_energy_target",
     "get_fasting_history",
     "get_fasting_stats",
     "get_food_details",
@@ -31,6 +32,7 @@ EXPECTED_TOOLS = {
     "get_frequent_foods",
     "get_macro_targets",
     "get_my_foods",
+    "get_nutrient_targets",
     "set_macro_targets",
     "get_nutrition_scores",
     "get_recent_foods",
@@ -41,10 +43,13 @@ EXPECTED_TOOLS = {
     "search_activities",
     "search_foods",
     "set_macro_split",
+    "set_macro_mode",
     "update_custom_food",
     "update_food_entry",
     "update_note",
+    "update_nutrient_targets",
     "update_recipe",
+    "update_weight_goal",
 }
 
 

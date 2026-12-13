@@ -141,13 +141,20 @@ FIXED_TARGET_PREFS = {
     "protein_g": "targets.fixed.protein",
     "fat_g": "targets.fixed.fats",
     "net_carbs_g": "targets.fixed.net.carbs",
+    "total_carbs_g": "targets.fixed.total.carbs",
 }
 
 # The same macros also live as per-nutrient target rows (get_targets /
 # edit_target), which is what the app shows next to the diary totals. The two
 # stores are independent, so set_macro_targets writes both.
-TARGET_ROW_IDS = {"protein_g": 203, "fat_g": 204, "net_carbs_g": -1205}
+TARGET_ROW_IDS = {
+    "protein_g": NUTRIENT_IDS["protein"],
+    "fat_g": NUTRIENT_IDS["fat"],
+    "net_carbs_g": NUTRIENT_IDS["net_carbs"],
+    "total_carbs_g": NUTRIENT_IDS["carbs"],
+}
 SODIUM_ID = 307
+MACRO_MODES = {"fixed_targets": "0", "macro_ratios": "6"}
 
 # Compatibility defaults for missing DGnn names or DGnnON visibility prefs.
 _DIARY_GROUP_DEFAULTS = (
@@ -2461,15 +2468,76 @@ class CronometerClient:
             raise CronometerError(f"edit_target {nutrient_id} failed: {data}")
         return body
 
+    def get_nutrient_targets(self) -> list[dict]:
+        """Return configured target rows with nutrient names and units."""
+        rows = self.get_target_rows()
+        definitions = self.get_nutrient_definitions()
+        return [
+            {**definitions.get(nutrient_id, {}), **row}
+            for nutrient_id, row in rows.items()
+        ]
+
+    def update_nutrient_targets(
+        self,
+        nutrient_id: int,
+        minimum: float | None = None,
+        maximum: float | None = None,
+        visible: bool | None = None,
+    ) -> dict:
+        """Change one configured target and verify its saved row."""
+        if (
+            nutrient_id in TARGET_ROW_IDS.values()
+            or nutrient_id == NUTRIENT_IDS["energy"]
+        ):
+            raise CronometerError(
+                "Use the macro or energy settings for protein, fat, carbs and energy."
+            )
+        if minimum is None and maximum is None and visible is None:
+            raise CronometerError("Pass at least one target field to change")
+        for bound in (minimum, maximum):
+            if bound is not None and (not math.isfinite(bound) or bound < 0):
+                raise CronometerError("Target bounds must be finite and nonnegative")
+
+        with self._macro_targets_lock:
+            current = self.get_target_rows().get(nutrient_id)
+            if current is None:
+                raise CronometerError(
+                    f"No configured target row for nutrient {nutrient_id}"
+                )
+            lower = current.get("min") if minimum is None else minimum
+            upper = current.get("max") if maximum is None else maximum
+            if lower is not None and upper is not None and lower > upper:
+                raise CronometerError("The target minimum must not exceed the maximum")
+            changes = {"min": lower, "max": upper}
+            if minimum is not None or maximum is not None:
+                changes["cus"] = True
+            if visible is not None:
+                changes["vis"] = visible
+            written = self._edit_target_row(current, nutrient_id, **changes)
+            saved = self.get_target_rows().get(nutrient_id)
+            if saved is None or any(
+                saved.get(key) != written[field]
+                for key, field in (
+                    ("min", "min"),
+                    ("max", "max"),
+                    ("vis", "vis"),
+                    ("custom", "cus"),
+                )
+            ):
+                raise CronometerError(
+                    f"Target {nutrient_id} did not read back as written; "
+                    "read the current target before retrying."
+                )
+            return saved
+
     def get_fixed_macro_targets(self) -> dict:
         """Macro targets, weight goal and sodium target.
 
         Gram targets come from profile prefs (what the diary summary and
         energy target use); `rows` shows the per-nutrient target rows the app
         displays next to the diary totals, which set_macro_targets keeps equal.
-        The daily energy target is not stored: Cronometer derives it from BMR,
-        activity and `weightGoal` (weight change per week, negative to lose),
-        so the weight goal is how the calorie target moves.
+        The weekly weight-change rate is stored in `weightGoal` and affects
+        energy targets in calculated mode.
         """
         prefs = self._get_profile_prefs()
 
@@ -2483,6 +2551,11 @@ class CronometerClient:
         out = {name: num(key) for name, key in FIXED_TARGET_PREFS.items()}
         out["weight_goal_per_week"] = num("weightGoal")
         out["weight_unit"] = prefs.get("weightUnit")
+        mode = str(prefs.get("macroIndex"))
+        out["macro_mode"] = next(
+            (name for name, index in MACRO_MODES.items() if index == mode), None
+        )
+        out["macro_mode_id"] = prefs.get("macroIndex")
         rows = self.get_target_rows()
         sodium = rows.get(SODIUM_ID) or {}
         out["sodium_mg_min"] = sodium.get("min")
@@ -2496,6 +2569,22 @@ class CronometerClient:
         }
         return out
 
+    def get_energy_target(self, day: date | None = None) -> dict:
+        """Return the effective diary target and the saved custom kcal setting."""
+        day = day or self.today()
+        diary = self.get_diary(day)
+        macros = (diary.get("summary") or {}).get("macros") or {}
+        custom = self._get_profile_prefs().get("targets.custom.energy.target")
+        try:
+            custom_kcal = float(custom)
+        except TypeError, ValueError:
+            custom_kcal = None
+        return {
+            "date": day.isoformat(),
+            "effective_target_kcal": macros.get("energy"),
+            "saved_custom_target_kcal": custom_kcal,
+        }
+
     def set_macro_targets(
         self,
         protein_g: float | None = None,
@@ -2504,6 +2593,7 @@ class CronometerClient:
         weight_goal_per_week: float | None = None,
         sodium_mg_min: float | None = None,
         sodium_mg_max: float | None = None,
+        total_carbs_g: float | None = None,
     ) -> dict:
         """Set macro targets in grams, the weekly weight goal and/or sodium.
 
@@ -2515,7 +2605,12 @@ class CronometerClient:
         require Fixed Targets mode. Validation completes before any write,
         and both stores are read back; raises if a value did not stick.
         """
-        grams = {"protein_g": protein_g, "fat_g": fat_g, "net_carbs_g": net_carbs_g}
+        grams = {
+            "protein_g": protein_g,
+            "fat_g": fat_g,
+            "net_carbs_g": net_carbs_g,
+            "total_carbs_g": total_carbs_g,
+        }
         for name, val in grams.items():
             if val is not None and not 0 <= val <= 1000:
                 raise CronometerError(f"{name} must be between 0 and 1000, got {val}")
@@ -2772,6 +2867,18 @@ class CronometerClient:
         data = self._request("/api/v2/set_pref", payload)
         if data.get("result") != "SUCCESS":
             raise CronometerError(f"Failed to set {key}: {data}")
+
+    def set_macro_mode(self, mode: str) -> dict:
+        """Switch between Fixed Targets and Macro Ratios."""
+        if mode not in MACRO_MODES:
+            raise CronometerError("Choose fixed_targets or macro_ratios")
+        desired = MACRO_MODES[mode]
+        with self._macro_targets_lock, self._macro_split_lock:
+            if str(self._get_profile_prefs().get("macroIndex")) != desired:
+                self._set_macro_pref("macroIndex", desired)
+                if str(self._get_profile_prefs().get("macroIndex")) != desired:
+                    raise CronometerError("Macro mode did not read back as written")
+        return {"macro_mode": mode}
 
     def _restore_macro_split(self, original: dict, attempted: list[str]) -> str:
         issues = []
